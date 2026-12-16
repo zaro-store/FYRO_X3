@@ -1,0 +1,5 @@
+{
+  "update_manifest_url": "https://raw.githubusercontent.com/zaro-store/FYRO_X3/main/update-manifest.json",
+  "scan_timeout_ms": 500,
+  "max_workers": 48
+}

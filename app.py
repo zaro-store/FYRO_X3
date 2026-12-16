@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 APP = "FYRO_X3 SECRET LAB"
-VERSION = "3.0.0"
+VERSION = "3.0.1"
 BG = "#030805"; PANEL = "#07130c"; PANEL2 = "#0a1b10"; GREEN = "#39ff68"; MUTED = "#8bb99a"; LINE = "#176331"; RED = "#ff5555"; AMBER = "#ffd166"
 BASE = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "FYRO_X3_SECRET_LAB"
 BASE.mkdir(parents=True, exist_ok=True)
@@ -125,7 +125,7 @@ class Lab(tk.Tk):
             self.button(tools,n,cmd).pack(fill="x",padx=14,pady=5)
         term=self.panel(self.main,"FYRO_X3 TERMINAL"); term.pack(fill="x")
         self.terminal=tk.Text(term,height=7,bg="#020704",fg="#70ff91",insertbackground=GREEN,font=("Consolas",9),relief="flat",wrap="word")
-        self.terminal.pack(fill="x",padx=12,pady=(0,12)); self.terminal.configure(state="disabled")
+        self.terminal.pack(fill="x",padx=12,pady=(0,12))
         for line in self.recent_events(): self.terminal.insert("end",line+"\n")
         self.terminal.configure(state="disabled")
 

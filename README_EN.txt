@@ -1,11 +1,20 @@
-FYRO_X3 SECRET LAB v2.0.0
+FYRO_X3 SECRET LAB v3.0.0
 
-Windows desktop defensive network utility. English interface.
+Windows desktop defensive security workstation with a neon-green command-center interface.
 
-BUILD: Install Python 3.10+ on Windows, extract the folder, run BUILD_EXE.bat. Output: dist\FYRO_X3.exe.
+BUILD
+- Install Python 3.10+ on Windows.
+- Run BUILD_EXE.bat.
+- Output: dist\FYRO_X3.exe (includes a generated FYRO shield application icon).
 
-FEATURES: Animated local radar and event terminal; private IPv4 /24 ping discovery with child console windows suppressed; best-effort ARP MAC and reverse-DNS lookup; seven sections; local SQLite case storage; GitHub Releases updater with SHA-256 verification.
+MODULES
+Dashboard with animated local radar and event terminal; Network Intelligence for responding devices on the current private IPv4 /24; Cyber Defense read-only Windows Defender and Firewall checks; Android Recovery connection status and safe guidance; Website Security read-only HTTPS/header review; Scam Investigation local URL-format triage; Security Monitoring local event history; Case Management with persistent SQLite notes; Device Reset & Recovery safety guidance; Malware Lab static file metadata, SHA-256 and printable-string triage.
 
-LIMITATIONS: Only the current private /24 network is scanned. Devices that block ping may not appear. Some sections are safe guided workflows, not full automated security suites. This is not an antivirus or operating system.
+DATA
+Case database and settings are stored under %LOCALAPPDATA%\FYRO_X3_SECRET_LAB.
 
-UPDATES: Tags beginning with v trigger a Windows EXE build. GitHub Actions publishes FYRO_X3.exe and updates update-manifest.json. The app checks the manifest and verifies SHA-256 before installing a release.
+LIMITATIONS & SAFETY
+This is a defensive utility, not an operating system or a full antivirus/EDR. Network discovery can miss devices that block ping. Website checks are basic read-only checks and do not prove a site is safe. URL triage is not a reputation verdict. Static file strings and hashes do not prove malware status. Malware Lab never executes, modifies, spreads, hides, or generates malware. Android tools do not bypass screen locks, accounts, or Factory Reset Protection. Reset guidance warns about data loss.
+
+UPDATES
+The app checks the official FYRO_X3 GitHub release manifest and verifies SHA-256 before installing a published update. Automatic replacement is available only in a packaged Windows EXE and has not been validated on every Windows configuration.

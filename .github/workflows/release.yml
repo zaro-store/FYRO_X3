@@ -7,7 +7,9 @@ on:
       - main
     paths:
       - 'app.py'
+      - 'make_icon.py'
       - 'requirements.txt'
+      - 'BUILD_EXE.bat'
       - '.github/workflows/release.yml'
     tags:
       - 'v*'
@@ -27,12 +29,10 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
       - name: Determine release version
         id: meta
         shell: pwsh
@@ -48,13 +48,12 @@ jobs:
           $tag = "v$version"
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-
       - name: Install build dependencies
-        run: python -m pip install --upgrade pip pyinstaller
-
+        run: python -m pip install --upgrade pip pyinstaller pillow
+      - name: Generate application icon
+        run: python make_icon.py
       - name: Build standalone Windows app
-        run: pyinstaller --noconfirm --clean --onefile --windowed --name FYRO_X3 app.py
-
+        run: pyinstaller --noconfirm --clean --onefile --windowed --icon=fyro.ico --name FYRO_X3 app.py
       - name: Generate verified update manifest
         shell: pwsh
         run: |
@@ -62,13 +61,8 @@ jobs:
           $tag = "${{ steps.meta.outputs.tag }}"
           $hash = (Get-FileHash 'dist/FYRO_X3.exe' -Algorithm SHA256).Hash.ToLower()
           $download = "https://github.com/${{ github.repository }}/releases/download/$tag/FYRO_X3.exe"
-          @{
-            version = $version
-            download_url = $download
-            sha256 = $hash
-          } | ConvertTo-Json | Set-Content update-manifest.json -Encoding utf8
+          @{ version = $version; download_url = $download; sha256 = $hash } | ConvertTo-Json | Set-Content update-manifest.json -Encoding utf8
           Copy-Item update-manifest.json "$env:RUNNER_TEMP/update-manifest.json" -Force
-
       - name: Publish Windows release
         uses: softprops/action-gh-release@v2
         with:
@@ -77,7 +71,6 @@ jobs:
           files: dist/FYRO_X3.exe
           overwrite_files: true
           generate_release_notes: true
-
       - name: Publish updater manifest to main
         shell: pwsh
         run: |

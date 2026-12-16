@@ -48,8 +48,9 @@ class Lab(tk.Tk):
         self.style.configure("TNotebook", background="#050a08", borderwidth=0)
         self.style.configure("TNotebook.Tab", background="#101b16", foreground="#8bffb2", padding=(13, 9), font=("Consolas", 9, "bold"))
         self.style.map("TNotebook.Tab", background=[("selected", "#174b2c")], foreground=[("selected", "#e1ffea")])
-        self.build()
+        # Initialize persistent storage before building pages that read it.
         self.init_db()
+        self.build()
         self.write_log(f"{APP} v{VERSION} initialized.")
         self.write_log("Ready. Scan only networks you own or are authorized to assess.")
         self.animate()

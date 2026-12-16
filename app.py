@@ -53,6 +53,7 @@ class Lab(tk.Tk):
         self.write_log(f"{APP} v{VERSION} initialized.")
         self.write_log("Ready. Scan only networks you own or are authorized to assess.")
         self.animate()
+        self.after(2500, self.check_updates)
 
     def build(self):
         top = tk.Frame(self, bg="#07110c", height=72)

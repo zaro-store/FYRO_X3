@@ -241,7 +241,8 @@ class Lab(tk.Tk):
                 raise ValueError("Update manifest SHA-256 is invalid or the first release is not published yet.")
             self.after(0, lambda: self.install_update(ver, download, sha))
         except Exception as exc:
-            self.after(0, lambda: messagebox.showerror("Update check failed", str(exc)))
+            err = str(exc)
+            self.after(0, lambda err=err: messagebox.showerror("Update check failed", err))
             self.write_log("Update check failed: " + str(exc))
 
     def install_update(self, version, url, expected_hash):
@@ -273,7 +274,8 @@ class Lab(tk.Tk):
             subprocess.Popen(["cmd", "/c", str(script)], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             self.after(0, self.destroy)
         except Exception as exc:
-            self.after(0, lambda: messagebox.showerror("Update failed", str(exc)))
+            err = str(exc)
+            self.after(0, lambda err=err: messagebox.showerror("Update failed", err))
             self.write_log("Update failed: " + str(exc))
 
 if __name__ == "__main__":

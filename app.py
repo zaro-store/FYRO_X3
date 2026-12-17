@@ -1,416 +1,247 @@
-import tkinter as tk
-from tkinter import ttk, messagebox, simpledialog, filedialog
-import socket, subprocess, threading, ipaddress, re, sqlite3, os, json, urllib.request, hashlib, sys, time, math, ssl
+from flask import Flask, request, redirect, url_for, session, render_template_string, jsonify
+from werkzeug.security import generate_password_hash, check_password_hash
 from pathlib import Path
-from urllib.parse import urlparse
+import sqlite3, os, secrets, time, socket, ipaddress, subprocess, platform, hashlib, re, threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-APP = "FYRO_X3 SECRET LAB"
-VERSION = "3.0.1"
-BG = "#030805"; PANEL = "#07130c"; PANEL2 = "#0a1b10"; GREEN = "#39ff68"; MUTED = "#8bb99a"; LINE = "#176331"; RED = "#ff5555"; AMBER = "#ffd166"
-BASE = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "FYRO_X3_SECRET_LAB"
-BASE.mkdir(parents=True, exist_ok=True)
-DB = BASE / "fyro_cases.db"
-SETTINGS = BASE / "settings.json"
-MANIFEST = "https://raw.githubusercontent.com/zaro-store/FYRO_X3/main/update-manifest.json"
-DEFAULT = {"update_manifest_url": MANIFEST, "scan_timeout_ms": 500}
-try: CFG = {**DEFAULT, **json.loads(SETTINGS.read_text(encoding="utf-8"))}
-except Exception: CFG = DEFAULT.copy()
+ROOT = Path(__file__).resolve().parent
+DATA = Path.home() / ".fyro_x3"
+DATA.mkdir(exist_ok=True)
+DB = DATA / "fyro.db"
+SECRET_FILE = DATA / "session.key"
+if not SECRET_FILE.exists():
+    SECRET_FILE.write_text(secrets.token_hex(32), encoding="utf-8")
+app = Flask(__name__)
+app.secret_key = SECRET_FILE.read_text(encoding="utf-8")
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict", MAX_CONTENT_LENGTH=12*1024*1024)
 
-def hidden_run(args, timeout=5):
-    kw = {"capture_output": True, "text": True, "timeout": timeout}
-    if os.name == "nt": kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    return subprocess.run(args, **kw)
+SECTIONS = [
+ ("dashboard","Command Center","Live overview","◈"),
+ ("network","Network Intelligence","Authorized local discovery","⌁"),
+ ("defense","Cyber Defense","Windows protection checks","⬡"),
+ ("android","Android Recovery Center","Owner-authorized device diagnostics","▣"),
+ ("website","Website Security","Read-only web checks","◎"),
+ ("scam","Scam Investigation","URL and message triage","⌕"),
+ ("monitor","Security Monitoring","Local event timeline","▤"),
+ ("cases","Case Management","Investigation workspace","▣"),
+ ("recovery","Device Reset & Recovery","Safe recovery guidance","↻"),
+ ("malware","Malware Analysis Lab","Static file analysis","⚗"),
+ ("robotics","Robot Programming Lab","Arduino, ESP32 and robotics","⌘"),
+ ("virus","Virus Research Lab","Defensive malware research","⛨"),
+]
+NAMES = {x[0]:x[1] for x in SECTIONS}
+
+def db():
+    c=sqlite3.connect(DB); c.row_factory=sqlite3.Row
+    c.execute("CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, password TEXT NOT NULL)")
+    c.execute("CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, created TEXT NOT NULL, section TEXT NOT NULL, message TEXT NOT NULL)")
+    c.execute("CREATE TABLE IF NOT EXISTS cases(id INTEGER PRIMARY KEY, title TEXT NOT NULL, notes TEXT NOT NULL, created TEXT NOT NULL)")
+    c.commit(); return c
+
+def log(section, message):
+    c=db(); c.execute("INSERT INTO events(created,section,message) VALUES(?,?,?)",(time.strftime("%Y-%m-%d %H:%M:%S"),section,message)); c.commit(); c.close()
+
+def setup_needed():
+    c=db(); n=c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]; c.close(); return n==0
+
+def page(title, subtitle, body, active="dashboard"):
+    return render_template_string(TEMPLATE, title=title, subtitle=subtitle, body=body, active=active, sections=SECTIONS, setup=setup_needed())
+
+LOGIN = """
+<div class="auth-wrap"><div class="auth-card"><div class="sigil">⛨</div><div class="eyebrow">FYRO_X3 // PRIVATE ACCESS</div>
+<h1>{{ 'INITIALIZE YOUR LAB' if setup else 'AUTHENTICATION REQUIRED' }}</h1>
+<p>{{ 'Create the owner password. It is stored as a secure hash on this computer.' if setup else 'Local owner access only.' }}</p>
+<form method="post"><label>OWNER PASSWORD</label><input name="password" type="password" minlength="12" required autocomplete="new-password" placeholder="At least 12 characters">
+{% if setup %}<label>CONFIRM PASSWORD</label><input name="confirm" type="password" minlength="12" required>{% endif %}
+<button class="primary wide">{{ 'CREATE PRIVATE ACCESS' if setup else 'UNLOCK FYRO_X3' }}</button></form><small>Runs locally on this PC. Do not expose the server to the public internet.</small></div></div>
+"""
+
+@app.route("/login", methods=["GET","POST"])
+def login():
+    if request.method=="POST":
+        pw=request.form.get("password","")
+        c=db()
+        if setup_needed():
+            if len(pw)<12 or pw!=request.form.get("confirm",""):
+                c.close(); return render_template_string(LOGIN,setup=True,error="Passwords must match and contain at least 12 characters.")
+            c.execute("INSERT INTO users(password) VALUES(?)",(generate_password_hash(pw),)); c.commit(); c.close()
+            session.clear(); session["owner"]=True; log("Access","Owner password initialized"); return redirect(url_for("home"))
+        row=c.execute("SELECT password FROM users LIMIT 1").fetchone(); c.close()
+        if row and check_password_hash(row["password"],pw):
+            session.clear(); session["owner"]=True; log("Access","Owner authenticated"); return redirect(url_for("home"))
+        return render_template_string(LOGIN,setup=False,error="Invalid password.")
+    return render_template_string(LOGIN,setup=setup_needed(),error="")
+
+@app.route("/logout")
+def logout():
+    session.clear(); return redirect(url_for("login"))
+
+@app.before_request
+def gate():
+    if request.endpoint not in ("login","static") and not session.get("owner"):
+        return redirect(url_for("login"))
+
+@app.route("/")
+def home():
+    return redirect(url_for("section",name="dashboard"))
+
+@app.route("/lab/<name>")
+def section(name):
+    if name not in NAMES: return redirect(url_for("home"))
+    title=NAMES[name]
+    bodies={
+    "dashboard":"""<div class="stats"><div class="stat"><span>LAB STATUS</span><b>ONLINE</b><small>Local workstation</small></div><div class="stat"><span>NETWORK NODES</span><b id="nodeCount">--</b><small>Last authorized scan</small></div><div class="stat"><span>OPEN CASES</span><b>{{ cases }}</b><small>Stored locally</small></div><div class="stat"><span>SECURITY EVENTS</span><b>{{ events }}</b><small>Local activity log</small></div></div>
+<div class="grid2"><section class="panel radar-panel"><div class="panel-head"><span>LOCAL NETWORK RADAR</span><i>LIVE VISUALIZER</i></div><canvas id="radar" width="620" height="430"></canvas><div class="radar-foot"><span class="pulse"></span> RADAR IDLE <button class="mini" onclick="scanNetwork()">START AUTHORIZED SCAN</button></div></section><section class="panel"><div class="panel-head">SYSTEM TELEMETRY</div><div class="telemetry"><div><span>HOST</span><b id="hostName">LOCAL HOST</b></div><div><span>PLATFORM</span><b>{{ platform }}</b></div><div><span>ACCESS MODE</span><b>OWNER / LOCAL</b></div><div><span>NETWORK SCOPE</span><b>PRIVATE LAN ONLY</b></div></div><div class="notice">FYRO is a defensive workstation. Browser-based modules cannot directly control every Windows, Android, Bluetooth or USB device.</div></section></div>
+<section class="panel terminal-panel"><div class="panel-head">COMMAND TERMINAL <i>FYRO CORE / SAFE COMMANDS</i></div><div class="terminal" id="terminal"><div>[SYSTEM] FYRO_X3 secure session initialized.</div><div>[READY] Type help to view available lab commands.</div></div><form class="command" onsubmit="runCommand(event,'dashboard')"><b>fyro@core:~$</b><input id="cmd-dashboard" autocomplete="off" placeholder="help"><button>EXECUTE</button></form></section>""",
+    "network":"""<div class="notice">Discovery is limited to your current private IPv4 /24 network. It may miss sleeping devices, devices blocking ping, and devices not on this LAN. Nearby Bluetooth discovery is not the same as Wi-Fi/LAN discovery.</div><div class="toolbar"><button class="primary" onclick="scanNetwork()">⌁ START LOCAL SCAN</button><span id="scanStatus">STANDING BY</span></div><section class="panel"><div class="panel-head">DISCOVERED NETWORK NODES <i id="scanCount">0 NODES</i></div><div class="table-wrap"><table><thead><tr><th>IP ADDRESS</th><th>HOSTNAME</th><th>MAC ADDRESS</th><th>STATUS</th></tr></thead><tbody id="devices"><tr><td colspan="4">No scan data yet.</td></tr></tbody></table></div></section><section class="panel terminal-panel"><div class="panel-head">NETWORK TERMINAL</div><div class="terminal" id="terminal"><div>[NET] Scope: current private IPv4 /24 only.</div></div><form class="command" onsubmit="runCommand(event,'network')"><b>fyro@network:~$</b><input id="cmd-network" placeholder="help"><button>EXECUTE</button></form></section>""",
+    "defense":"""<div class="notice">Read-only checks only. FYRO will never disable Defender, Firewall, or other security controls.</div><div class="action-grid"><button onclick="apiAction('defender')">CHECK MICROSOFT DEFENDER</button><button onclick="apiAction('firewall')">CHECK WINDOWS FIREWALL</button><button onclick="apiAction('security')">OPEN WINDOWS SECURITY</button></div><pre class="output" id="actionOutput">Awaiting diagnostic request...</pre>""",
+    "android":"""<div class="notice">Connect only devices you own or are authorized to service. No lock, account, or Factory Reset Protection bypass.</div><div class="action-grid"><button onclick="apiAction('adb')">CHECK ADB CONNECTION</button><button onclick="apiAction('android_guide')">RECOVERY CHECKLIST</button></div><pre class="output" id="actionOutput">ADB is an optional local diagnostic. Install Android Platform Tools separately.</pre>""",
+    "website":"""<div class="notice">Read-only HTTPS header review for a website you own or have permission to assess. No exploitation or crawling.</div><div class="input-row"><input id="websiteUrl" placeholder="https://your-domain.example"><button class="primary" onclick="apiAction('website')">RUN SAFE REVIEW</button></div><pre class="output" id="actionOutput">Waiting for a target URL...</pre>""",
+    "scam":"""<div class="notice">Format heuristics only. This cannot confirm whether a link, sender, or offer is legitimate.</div><div class="input-row"><input id="scamUrl" placeholder="Paste a suspicious URL"><button class="primary" onclick="apiAction('scam')">TRIAGE URL</button></div><pre class="output" id="actionOutput">No URL analyzed.</pre>""",
+    "monitor":"""<div class="toolbar"><button class="primary" onclick="location.reload()">REFRESH EVENT STREAM</button></div><section class="panel"><div class="panel-head">LOCAL SECURITY EVENT STREAM</div><div class="event-list">{% for e in event_rows %}<div class="event"><time>{{e.created}}</time><b>{{e.section}}</b><span>{{e.message}}</span></div>{% else %}<div class="empty">No events recorded.</div>{% endfor %}</div></section><div class="notice">This is FYRO's own activity log, not a full antivirus or endpoint detection system.</div>""",
+    "cases":"""<section class="panel"><div class="panel-head">INVESTIGATION CASEBOOK</div><form class="case-form" method="post" action="/case"><input name="title" required placeholder="Case title"><textarea name="notes" placeholder="Investigation notes"></textarea><button class="primary">CREATE CASE</button></form><div class="event-list">{% for c in case_rows %}<div class="event"><time>#{{c.id}} · {{c.created}}</time><b>{{c.title}}</b><span>{{c.notes}}</span></div>{% else %}<div class="empty">No cases created.</div>{% endfor %}</div></section>""",
+    "recovery":"""<div class="notice warning">A factory reset erases local data. Back up first and confirm you know the account credentials required after reset.</div><section class="panel"><div class="panel-head">SAFE RECOVERY WORKFLOW</div><ol class="checklist"><li>Confirm device ownership and exact model.</li><li>Back up photos, files, authenticator access and recovery keys.</li><li>Verify the Google, Samsung, Apple or Windows account credentials.</li><li>Use the manufacturer's official recovery procedure.</li><li>Never use unofficial lock or account bypass tools.</li></ol></section>""",
+    "malware":"""<div class="notice">Static analysis only. Uploaded files are processed in memory, not executed or stored. Maximum file size: 12 MB.</div><section class="panel"><div class="panel-head">STATIC FILE TRIAGE</div><form id="fileForm" class="input-row"><input type="file" name="sample" required><button class="primary">ANALYZE SAMPLE</button></form><pre class="output" id="actionOutput">SHA-256, file size, type and printable strings will appear here.</pre></section>""",
+    "robotics":"""<div class="notice">Write and inspect robot firmware examples. This browser editor does not compile, flash, or connect to hardware by itself.</div><div class="robot-layout"><section class="panel"><div class="panel-head">BOARD PROFILE</div><select id="board"><option>Arduino Uno</option><option>ESP32</option><option>Arduino Nano</option></select><div class="action-grid vertical"><button onclick="loadRobot('blink')">LED BLINK TEMPLATE</button><button onclick="loadRobot('servo')">SERVO SWEEP TEMPLATE</button><button onclick="loadRobot('ultrasonic')">ULTRASONIC SENSOR TEMPLATE</button></div></section><section class="panel editor-panel"><div class="panel-head">ROBOT FIRMWARE EDITOR <i>LOCAL DRAFT</i></div><textarea id="robotCode" spellcheck="false">void setup() {\\n  pinMode(LED_BUILTIN, OUTPUT);\\n}\\n\\nvoid loop() {\\n  digitalWrite(LED_BUILTIN, HIGH);\\n  delay(500);\\n  digitalWrite(LED_BUILTIN, LOW);\\n  delay(500);\\n}</textarea><div class="toolbar"><button class="primary" onclick="inspectCode()">CHECK CODE STRUCTURE</button><button onclick="downloadCode()">EXPORT .INO</button></div><pre class="output" id="robotOutput">Select a template or edit your firmware.</pre></section></div>""",
+    "virus":"""<div class="notice warning">Research-only workspace. No virus creation, payloads, persistence, spreading, evasion, credential theft, or destructive actions.</div><div class="action-grid"><button onclick="apiAction('hash_help')">HASH & SAMPLE IDENTIFICATION</button><button onclick="apiAction('ioc_help')">INDICATOR OF COMPROMISE GUIDE</button><button onclick="apiAction('containment')">INCIDENT CONTAINMENT PLAYBOOK</button></div><pre class="output" id="actionOutput">Defensive malware research console ready.</pre><section class="panel terminal-panel"><div class="panel-head">RESEARCH TERMINAL</div><div class="terminal" id="terminal"><div>[RESEARCH] Safe analysis environment initialized.</div></div><form class="command" onsubmit="runCommand(event,'virus')"><b>fyro@research:~$</b><input id="cmd-virus" placeholder="help"><button>EXECUTE</button></form></section>"""
+    }
+    c=db()
+    ctx={"cases":c.execute("SELECT COUNT(*) n FROM cases").fetchone()["n"],"events":c.execute("SELECT COUNT(*) n FROM events").fetchone()["n"],"platform":platform.system()+" "+platform.release(),"event_rows":c.execute("SELECT * FROM events ORDER BY id DESC LIMIT 60").fetchall(),"case_rows":c.execute("SELECT * FROM cases ORDER BY id DESC LIMIT 50").fetchall()}
+    c.close()
+    body=render_template_string(bodies[name],**ctx)
+    return page(title,{"dashboard":"Secure operations overview and local telemetry.","network":"Map responding devices on your authorized local network.","robotics":"Design and validate firmware drafts for supported robotics boards.","virus":"Defensive malware research, indicators and incident response."}.get(name,"Specialized defensive workspace."),body,name)
+
+@app.route("/case",methods=["POST"])
+def create_case():
+    title=request.form.get("title","").strip()[:120]; notes=request.form.get("notes","").strip()[:4000]
+    if title:
+        c=db(); c.execute("INSERT INTO cases(title,notes,created) VALUES(?,?,?)",(title,notes,time.strftime("%Y-%m-%d %H:%M"))); c.commit(); c.close(); log("Cases","Created case: "+title)
+    return redirect(url_for("section",name="cases"))
+
+@app.route("/api/command",methods=["POST"])
+def command():
+    data=request.get_json(silent=True) or {}; section=data.get("section","dashboard"); cmd=data.get("command","").strip().lower()
+    allowed={"help":"Available: help, status, modules, scope, clear","status":"FYRO_X3 local defensive session is active.","modules":"12 modules loaded: dashboard, network, defense, android, website, scam, monitor, cases, recovery, malware, robotics, virus.","scope":"Authorized local systems only. No public-range or third-party scanning.","clear":"Terminal display can be cleared from the interface."}
+    out=allowed.get(cmd,"Command not recognized. Type help. This terminal accepts FYRO safe commands only; it is not an operating-system shell.")
+    log(section,"Terminal command: "+cmd[:80])
+    return jsonify(output=out,stamp=time.strftime("%H:%M:%S"))
 
 def local_ip():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("192.0.2.1", 80)); return s.getsockname()[0]
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+    try: s.connect(("192.0.2.1",80)); return s.getsockname()[0]
     except Exception: return "127.0.0.1"
     finally: s.close()
 
-def version_tuple(v): return tuple(int(x) for x in str(v).split(".")[:3])
+@app.route("/api/scan",methods=["POST"])
+def scan():
+    ip=local_ip()
+    if ip=="127.0.0.1": return jsonify(error="No active local network interface detected."),400
+    net=ipaddress.ip_network(ip+"/24",strict=False)
+    if not net.is_private: return jsonify(error="Scan blocked: detected network is not private."),403
+    def probe(addr):
+        cmd=["ping","-n","1","-w","350",str(addr)] if os.name=="nt" else ["ping","-c","1","-W","1",str(addr)]
+        try: return str(addr) if subprocess.run(cmd,capture_output=True,timeout=2).returncode==0 else None
+        except Exception: return None
+    found=[ip]
+    with ThreadPoolExecutor(max_workers=24) as pool:
+        fs=[pool.submit(probe,a) for a in net.hosts() if str(a)!=ip]
+        for f in as_completed(fs):
+            x=f.result()
+            if x: found.append(x)
+    macs={}
+    try:
+        out=subprocess.run(["arp","-a"],capture_output=True,text=True,timeout=4).stdout
+        for line in out.splitlines():
+            m=re.search(r"(\\d+\\.\\d+\\.\\d+\\.\\d+)\\s+([0-9a-fA-F:-]{17})",line)
+            if m: macs[m.group(1)]=m.group(2)
+    except Exception: pass
+    rows=[]
+    for addr in sorted(set(found),key=lambda x:tuple(map(int,x.split(".")))):
+        try: host=socket.gethostbyaddr(addr)[0]
+        except Exception: host="Unknown device"
+        rows.append({"ip":addr,"host":host,"mac":macs.get(addr,"Not in ARP cache"),"status":"RESPONDING"})
+    log("Network",f"Local /24 scan completed: {len(rows)} responding nodes")
+    return jsonify(devices=rows,scope=str(net))
 
-class Lab(tk.Tk):
-    def __init__(self):
-        super().__init__()
-        self.title(APP); self.geometry("1480x900"); self.minsize(1120, 740); self.configure(bg=BG)
-        self.devices=[]; self.scanning=False; self.angle=0; self.current="Dashboard"
-        self.style=ttk.Style(self); self.style.theme_use("clam")
-        self.style.configure("Treeview", background="#041008", foreground="#c8f7d4", fieldbackground="#041008", rowheight=30, borderwidth=0, font=("Segoe UI",10))
-        self.style.configure("Treeview.Heading", background="#102b18", foreground=GREEN, relief="flat", font=("Segoe UI",9,"bold"))
-        self.style.map("Treeview", background=[("selected","#14552a")])
-        self.init_db(); self.build(); self.navigate("Dashboard")
-        self.log("FYRO_X3 SECRET LAB v"+VERSION+" initialized.")
-        self.log("Ready. Use scanning tools only on networks you own or are authorized to assess.")
-        self.animate(); self.after(3000,self.check_updates)
+@app.route("/api/action",methods=["POST"])
+def action():
+    d=request.get_json(silent=True) or {}; a=d.get("action",""); out=""
+    try:
+        if a=="defender":
+            if os.name!="nt": out="This read-only check is available on Windows only."
+            else:
+                r=subprocess.run(["powershell","-NoProfile","-Command","Get-MpComputerStatus | Select-Object AntivirusEnabled,RealTimeProtectionEnabled,AntivirusSignatureLastUpdated | Format-List"],capture_output=True,text=True,timeout=12)
+                out=r.stdout or r.stderr or "No status returned."
+        elif a=="firewall":
+            if os.name!="nt": out="This read-only check is available on Windows only."
+            else:
+                r=subprocess.run(["netsh","advfirewall","show","allprofiles","state"],capture_output=True,text=True,timeout=8); out=r.stdout or r.stderr
+        elif a=="security":
+            if os.name=="nt": os.startfile("windowsdefender:"); out="Windows Security launch requested."
+            else: out="Open your operating system's built-in security center."
+        elif a=="adb":
+            r=subprocess.run(["adb","devices"],capture_output=True,text=True,timeout=8); out=r.stdout or r.stderr or "No ADB output."
+        elif a=="android_guide": out="1. Confirm ownership. 2. Back up accessible data. 3. Verify the linked account. 4. Follow the manufacturer's official recovery guide. No lock bypass."
+        elif a=="website":
+            from urllib.parse import urlparse
+            raw=d.get("url","").strip(); u=urlparse(raw if "://" in raw else "https://"+raw)
+            if not u.hostname: out="Enter a valid hostname."
+            else:
+                import urllib.request, ssl
+                req=urllib.request.Request("https://"+u.hostname,headers={"User-Agent":"FYRO-X3-ReadOnly/1.0"})
+                with urllib.request.urlopen(req,timeout=8,context=ssl.create_default_context()) as res:
+                    out="HOST: "+u.hostname+"\\nHTTP: "+str(res.status)+"\\n"+ "\\n".join(h+": "+str(res.headers.get(h,"NOT PRESENT")) for h in ["Strict-Transport-Security","Content-Security-Policy","X-Content-Type-Options","X-Frame-Options","Referrer-Policy"])
+        elif a=="scam":
+            from urllib.parse import urlparse
+            raw=d.get("url","").strip(); u=urlparse(raw if "://" in raw else "https://"+raw); host=u.hostname or ""
+            flags=[]
+            if not host or "." not in host: flags.append("Malformed hostname")
+            if "@" in raw: flags.append("Contains @ character")
+            if host.startswith("xn--") or ".xn--" in host: flags.append("Punycode hostname")
+            if len(host)>50: flags.append("Unusually long hostname")
+            out="HOST: "+(host or "not detected")+"\\nFLAGS: "+("; ".join(flags) if flags else "No simple format flags") +"\\nVERDICT: UNKNOWN. This is not a reputation check."
+        elif a=="hash_help": out="Use Malware Analysis Lab to calculate SHA-256 and inspect printable strings. Compare hashes with trusted vendor advisories; a hash alone is not a verdict."
+        elif a=="ioc_help": out="Record file hashes, suspicious domains, timestamps and affected asset IDs. Preserve evidence and validate indicators with trusted threat-intelligence sources."
+        elif a=="containment": out="1. Isolate the affected device from networks if safe. 2. Preserve logs and evidence. 3. Notify the responsible administrator. 4. Scan with trusted security tools. 5. Restore from known-good backups."
+        else: out="Unknown diagnostic."
+    except Exception as e: out="Diagnostic unavailable: "+str(e)
+    log("Diagnostics",a+" check requested")
+    return jsonify(output=out)
 
-    def init_db(self):
-        with sqlite3.connect(DB) as c:
-            c.execute("CREATE TABLE IF NOT EXISTS cases(id INTEGER PRIMARY KEY,title TEXT NOT NULL,notes TEXT,created TEXT NOT NULL)")
-            c.execute("CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,event TEXT NOT NULL,created TEXT NOT NULL)")
+@app.route("/api/analyze",methods=["POST"])
+def analyze():
+    f=request.files.get("sample")
+    if not f: return jsonify(error="Choose a file first."),400
+    blob=f.read(12*1024*1024+1)
+    if len(blob)>12*1024*1024: return jsonify(error="File exceeds 12 MB limit."),413
+    strings=re.findall(rb"[ -~]{7,}",blob[:1024*1024])
+    out="FILE: "+(Path(f.filename or "sample").name)+"\\nSIZE: "+str(len(blob))+" bytes\\nSHA-256: "+hashlib.sha256(blob).hexdigest()+"\\nPRINTABLE STRINGS (first 25):\\n"
+    out+="\\n".join(x.decode("ascii","replace")[:180] for x in strings[:25]) or "(none found)"
+    out+="\\n\\nStatic indicators only. This does not prove the file is safe or malicious."
+    log("Malware Lab","Static analysis completed for uploaded sample (not retained)")
+    return jsonify(output=out)
 
-    def build(self):
-        self.grid_columnconfigure(1,weight=1); self.grid_rowconfigure(1,weight=1)
-        top=tk.Frame(self,bg="#020603",height=82,highlightbackground=LINE,highlightthickness=1); top.grid(row=0,column=0,columnspan=2,sticky="nsew"); top.grid_propagate(False)
-        brand=tk.Frame(top,bg="#020603"); brand.pack(side="left",padx=24)
-        tk.Label(brand,text="◈ FYRO_X3",font=("Consolas",25,"bold"),fg="#f1fff4",bg="#020603").pack(anchor="w")
-        tk.Label(brand,text="// SECRET LAB",font=("Consolas",10,"bold"),fg=GREEN,bg="#020603").pack(anchor="w")
-        tk.Label(top,text="SECURE.  ANALYZE.  PROTECT.",font=("Consolas",12),fg=MUTED,bg="#020603").pack(side="left",padx=28)
-        self.top_status=tk.Label(top,text="● SYSTEM READY",font=("Consolas",10,"bold"),fg=GREEN,bg="#020603"); self.top_status.pack(side="right",padx=24)
-        self.version_label=tk.Label(top,text="v"+VERSION,font=("Consolas",10),fg=MUTED,bg="#020603"); self.version_label.pack(side="right",padx=12)
-        side=tk.Frame(self,bg="#050e08",width=260,highlightbackground=LINE,highlightthickness=1); side.grid(row=1,column=0,sticky="ns"); side.grid_propagate(False)
-        tk.Label(side,text="FYRO_X3",font=("Consolas",20,"bold"),fg=GREEN,bg="#050e08").pack(pady=(22,0))
-        tk.Label(side,text="YOUR DIGITAL SHIELD",font=("Consolas",8),fg=MUTED,bg="#050e08").pack(pady=(0,20))
-        self.nav={}
-        entries=[("Dashboard","⌂"),("Network Intelligence","◎"),("Cyber Defense","⬡"),("Android Recovery Center","▣"),("Website Security","◉"),("Scam Investigation","⌕"),("Security Monitoring","▤"),("Case Management","▣"),("Device Reset & Recovery","↻"),("Malware Lab","⚗")]
-        for name,ico in entries:
-            b=tk.Button(side,text=f"  {ico}   {name}",anchor="w",command=lambda n=name:self.navigate(n),bg="#050e08",fg="#c6e9d0",activebackground="#104522",activeforeground="#ffffff",relief="flat",bd=0,font=("Segoe UI",10,"bold"),padx=14,pady=12)
-            b.pack(fill="x",padx=8,pady=2); self.nav[name]=b
-        tk.Frame(side,bg=LINE,height=1).pack(fill="x",side="bottom",padx=12,pady=(0,12))
-        self.main=tk.Frame(self,bg=BG); self.main.grid(row=1,column=1,sticky="nsew",padx=16,pady=14); self.main.grid_columnconfigure(0,weight=1); self.main.grid_rowconfigure(0,weight=1)
-        bottom=tk.Frame(self,bg="#020603",height=30); bottom.grid(row=2,column=0,columnspan=2,sticky="ew")
-        tk.Label(bottom,text="FYRO_X3  //  LOCAL DEFENSIVE SECURITY WORKSTATION",fg="#679778",bg="#020603",font=("Consolas",8)).pack(side="left",padx=16,pady=6)
-        tk.Button(bottom,text="CHECK UPDATES",command=self.check_updates,bg="#0d3519",fg=GREEN,relief="flat",font=("Consolas",8,"bold")).pack(side="right",padx=12,pady=3)
+TEMPLATE = r"""
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{title}} | FYRO_X3 SECRET LAB</title><style>
+:root{--bg:#050907;--panel:#0a1410;--panel2:#0d1b14;--line:#1c5936;--green:#57ff91;--mint:#b8ffd0;--muted:#789b85;--red:#ff657a;--gold:#f4ce72}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 70% 0%,#10271a 0,transparent 40%),linear-gradient(135deg,#040705,#07110b 60%,#030605);color:#eaffef;font:14px Inter,Segoe UI,Arial;min-height:100vh}body:before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.16;background-image:linear-gradient(rgba(67,255,133,.07) 1px,transparent 1px),linear-gradient(90deg,rgba(67,255,133,.07) 1px,transparent 1px);background-size:42px 42px;mask-image:linear-gradient(to bottom,black,transparent)}.shell{display:grid;grid-template-columns:265px 1fr;min-height:100vh;position:relative}.sidebar{background:rgba(4,11,7,.94);border-right:1px solid #17452c;padding:22px 14px;display:flex;flex-direction:column;z-index:2}.brand{padding:10px 12px 25px;border-bottom:1px solid #163c27}.brandmark{font:800 27px Consolas;color:#f3fff6;letter-spacing:2px;text-shadow:0 0 22px #36ff7c}.brand small{display:block;color:var(--green);letter-spacing:4px;margin-top:6px;font:11px Consolas}.brand p{color:#6e9c7d;font:9px Consolas;letter-spacing:2px}.navlabel{color:#547b61;font:10px Consolas;letter-spacing:2px;padding:24px 12px 9px}.nav a{display:flex;align-items:center;gap:12px;color:#9bbca5;text-decoration:none;padding:12px;border:1px solid transparent;border-radius:7px;margin:3px 0;font-size:12px;transition:.2s}.nav a:hover,.nav a.active{background:linear-gradient(90deg,#123d25,#0b1d13);border-color:#236c40;color:#caffd9;box-shadow:inset 3px 0 var(--green),0 0 20px #1aff6410}.ico{width:22px;text-align:center;color:var(--green);font:18px Consolas}.sidefoot{margin-top:auto;padding:16px 10px;color:#557c62;font:10px Consolas;border-top:1px solid #173c27}.sidefoot a{color:var(--green);text-decoration:none}.main{padding:30px 36px;min-width:0}.topbar{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #183e29;padding-bottom:18px;margin-bottom:28px}.crumb{font:11px Consolas;color:#6f9e7e;letter-spacing:2px}.secure{color:var(--green);font:10px Consolas;letter-spacing:1px}.secure:before{content:"";display:inline-block;width:7px;height:7px;background:var(--green);border-radius:50%;box-shadow:0 0 12px var(--green);margin-right:9px}.heading h1{font:700 clamp(25px,3vw,38px) Consolas;margin:0;color:#dffff0;letter-spacing:1px;text-shadow:0 0 24px #37ff6a22}.heading p{color:var(--muted);margin:10px 0 25px}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:18px}.stat,.panel{background:linear-gradient(145deg,#0c1911dd,#07100bdd);border:1px solid #1b5132;box-shadow:0 12px 38px #0006,inset 0 1px #ffffff08;border-radius:9px}.stat{padding:18px;position:relative;overflow:hidden}.stat:after{content:"";position:absolute;width:90px;height:90px;border:1px solid #2b9850;border-radius:50%;right:-38px;top:-42px;opacity:.25}.stat span,.stat small{display:block;color:#729b7e;font:10px Consolas;letter-spacing:1px}.stat b{display:block;color:var(--green);font:700 26px Consolas;margin:12px 0 7px}.grid2{display:grid;grid-template-columns:1.15fr .85fr;gap:16px;margin-bottom:17px}.panel{padding:18px;margin-bottom:17px;min-width:0}.panel-head{display:flex;justify-content:space-between;gap:10px;color:#b9f6ca;font:11px Consolas;letter-spacing:1.5px;padding-bottom:14px;border-bottom:1px solid #1a422b;margin-bottom:15px}.panel-head i{font-style:normal;color:#598569;font-size:9px}.radar-panel canvas{width:100%;height:300px;display:block}.radar-foot{display:flex;align-items:center;gap:9px;color:#79a889;font:10px Consolas}.pulse{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 10px var(--green)}button{cursor:pointer;border:1px solid #286a40;background:#10271a;color:#caffd8;padding:10px 14px;border-radius:5px;font:10px Consolas;letter-spacing:.7px;transition:.2s}button:hover{background:#17452b;border-color:var(--green);box-shadow:0 0 18px #35ff6a20}.primary{background:linear-gradient(110deg,#14552d,#0e321d);border-color:#3a9b58;color:#eaffef}.mini{margin-left:auto;padding:7px 10px}.telemetry>div{display:flex;justify-content:space-between;padding:13px 2px;border-bottom:1px solid #173724}.telemetry span{color:#668b73;font:10px Consolas}.telemetry b{color:#c6f5d1;font:10px Consolas}.notice{border:1px solid #735e27;background:#211d0d;color:#d9c98f;padding:14px 16px;border-radius:6px;margin:0 0 17px;line-height:1.6;font-size:12px}.notice.warning{border-color:#743d36;background:#21110f;color:#e9a79e}.terminal{background:#020604;border:1px solid #183d28;border-radius:5px;padding:14px;height:140px;overflow:auto;color:#8df6a8;font:11px/1.8 Consolas}.terminal div:before{content:"› ";color:#3eaa61}.command{display:flex;align-items:center;gap:10px;background:#08130c;padding:10px;border:1px solid #1a492d;border-top:0}.command b{color:var(--green);font:11px Consolas;white-space:nowrap}.command input,.input-row input,.case-form input,.case-form textarea,select{background:#030906;border:1px solid #245237;color:#d7ffe1;padding:12px;border-radius:4px;outline:none;min-width:0}.command input{flex:1}.command input:focus,.input-row input:focus{border-color:var(--green)}.toolbar,.input-row{display:flex;gap:12px;align-items:center;margin:15px 0 20px}.toolbar span{color:#77a486;font:10px Consolas}.input-row input{flex:1;width:100%}.output{white-space:pre-wrap;overflow:auto;background:#020604;border:1px solid #183d28;padding:16px;color:#9ff3b3;border-radius:5px;min-height:140px;font:11px/1.7 Consolas}.table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;font:11px Consolas}th{text-align:left;color:#75a985;padding:12px;border-bottom:1px solid #255638}td{padding:13px 12px;border-bottom:1px solid #132e1e;color:#c9efd3}.action-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:20px 0}.action-grid.vertical{grid-template-columns:1fr}.action-grid button{min-height:55px}.event{display:grid;grid-template-columns:160px 150px 1fr;gap:12px;padding:14px 5px;border-bottom:1px solid #173724;color:#bde8c8}.event time{color:#638d70;font:10px Consolas}.event b{color:var(--green);font:10px Consolas}.event span{font-size:12px}.empty{padding:25px;color:#73957e}.case-form{display:grid;gap:10px;margin-bottom:20px}.case-form textarea{min-height:85px;resize:vertical}.checklist{color:#bce6c7;line-height:2.4}.robot-layout{display:grid;grid-template-columns:230px 1fr;gap:15px}.editor-panel textarea{width:100%;height:390px;resize:vertical;background:#020604;color:#9dffb5;border:1px solid #1a492d;padding:15px;font:12px/1.6 Consolas;outline:none}.editor-panel .toolbar{margin-bottom:0}.auth-wrap{min-height:100vh;display:grid;place-items:center;padding:20px}.auth-card{width:min(440px,100%);background:#09150e;border:1px solid #23623b;padding:36px;border-radius:12px;box-shadow:0 0 90px #1bff5b12}.sigil{text-align:center;color:var(--green);font-size:42px;text-shadow:0 0 25px #39ff68}.auth-card h1{text-align:center;font:22px Consolas;color:#dfffea}.auth-card p,.auth-card small{display:block;text-align:center;color:#769a82;line-height:1.6}.auth-card label{display:block;color:#83b592;font:10px Consolas;margin:18px 0 8px}.auth-card input{width:100%;background:#020805;border:1px solid #28563a;padding:13px;color:white}.wide{width:100%;margin:22px 0 10px}.error{color:#ff929d;text-align:center}.auth-card .eyebrow{text-align:center;color:var(--green);font:10px Consolas;letter-spacing:3px;margin-top:8px}@media(max-width:1000px){.shell{grid-template-columns:215px 1fr}.main{padding:22px}.stats{grid-template-columns:repeat(2,1fr)}.grid2{grid-template-columns:1fr}}@media(max-width:700px){.shell{display:block}.sidebar{padding:12px}.brand{padding:5px 10px 12px}.nav{display:flex;overflow:auto;gap:5px}.navlabel,.sidefoot{display:none}.nav a{white-space:nowrap;padding:9px}.main{padding:18px 13px}.stats{grid-template-columns:repeat(2,1fr)}.robot-layout{grid-template-columns:1fr}.action-grid{grid-template-columns:1fr}.event{grid-template-columns:1fr;gap:5px}.topbar{margin-bottom:20px}}
+</style></head><body>{% if setup or not session_owner %}<div class="auth-wrap"><div class="auth-card"><div class="sigil">⛨</div><div class="eyebrow">FYRO_X3 // PRIVATE ACCESS</div><h1>{{'INITIALIZE YOUR LAB' if setup else 'AUTHENTICATION REQUIRED'}}</h1><p>{{'Create the owner password. It is stored as a secure hash on this computer.' if setup else 'Local owner access only.'}}</p>{% if error %}<div class="error">{{error}}</div>{% endif %}<form method="post" action="/login"><label>OWNER PASSWORD</label><input name="password" type="password" minlength="12" required><label>{% if setup %}CONFIRM PASSWORD{% endif %}</label>{% if setup %}<input name="confirm" type="password" minlength="12" required>{% endif %}<button class="primary wide">{{'CREATE PRIVATE ACCESS' if setup else 'UNLOCK FYRO_X3'}}</button></form><small>Runs locally on this PC. Do not expose the server to the public internet.</small></div></div>{% else %}<div class="shell"><aside class="sidebar"><div class="brand"><div class="brandmark">⛨ FYRO_X3</div><small>SECRET LAB</small><p>SECURE // ANALYZE // PROTECT</p></div><div class="navlabel">OPERATIONS MODULES</div><nav class="nav">{% for s in sections %}<a href="/lab/{{s[0]}}" class="{{'active' if active==s[0] else ''}}"><span class="ico">{{s[3]}}</span>{{s[1]}}</a>{% endfor %}</nav><div class="sidefoot">LOCAL DEFENSIVE WORKSTATION<br><br><a href="/logout">[ LOCK SESSION ]</a></div></aside><main class="main"><div class="topbar"><div class="crumb">FYRO_X3 / SECRET OPERATIONS / {{title|upper}}</div><div class="secure">PRIVATE SESSION ACTIVE</div></div><div class="heading"><h1>{{title|upper}}</h1><p>{{subtitle}}</p></div>{{body|safe}}</main></div>{% endif %}<script>
+function termLine(id,text){let el=document.getElementById(id);if(!el)return;let d=document.createElement('div');d.textContent=text;el.appendChild(d);el.scrollTop=el.scrollHeight}
+async function runCommand(e,section){e.preventDefault();let inp=document.getElementById('cmd-'+section),cmd=inp.value.trim();if(!cmd)return;termLine('terminal', 'fyro@'+section+':~$ '+cmd);inp.value='';let r=await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({section,command:cmd})});let j=await r.json();termLine('terminal','['+j.stamp+'] '+j.output)}
+async function apiAction(action){let extra={};if(action==='website')extra.url=document.getElementById('websiteUrl').value;if(action==='scam')extra.url=document.getElementById('scamUrl').value;let el=document.getElementById('actionOutput');if(el)el.textContent='Running read-only diagnostic...';let r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...extra})});let j=await r.json();if(el)el.textContent=j.output}
+async function scanNetwork(){let s=document.getElementById('scanStatus');if(s)s.textContent='SCANNING PRIVATE LAN...';termLine('terminal','Starting bounded private /24 discovery...');let r=await fetch('/api/scan',{method:'POST'});let j=await r.json();if(!r.ok){if(s)s.textContent=j.error;termLine('terminal',j.error);return}let body=document.getElementById('devices');if(body)body.innerHTML='';j.devices.forEach(d=>{let tr=document.createElement('tr');[d.ip,d.host,d.mac,d.status].forEach(v=>{let td=document.createElement('td');td.textContent=v;tr.appendChild(td)});body&&body.appendChild(tr)});let c=document.getElementById('scanCount');if(c)c.textContent=j.devices.length+' NODES';let n=document.getElementById('nodeCount');if(n)n.textContent=j.devices.length;if(s)s.textContent='SCAN COMPLETE · '+j.scope;termLine('terminal','Completed: '+j.devices.length+' responding devices.')}
+const cv=document.getElementById('radar');if(cv){let ctx=cv.getContext('2d'),a=0;function draw(){let w=cv.width,h=cv.height,cx=w/2,cy=h/2,r=Math.min(w,h)*.43;ctx.clearRect(0,0,w,h);ctx.strokeStyle='#1b5733';ctx.lineWidth=1;for(let k=1;k<=4;k++){ctx.beginPath();ctx.arc(cx,cy,r*k/4,0,Math.PI*2);ctx.stroke()}ctx.beginPath();ctx.moveTo(cx-r,cy);ctx.lineTo(cx+r,cy);ctx.moveTo(cx,cy-r);ctx.lineTo(cx,cy+r);ctx.stroke();let g=ctx.createRadialGradient(cx,cy,0,cx,cy,r);g.addColorStop(0,'#44ff7b55');g.addColorStop(1,'#44ff7b00');ctx.fillStyle=g;ctx.beginPath();ctx.moveTo(cx,cy);ctx.arc(cx,cy,r,a,a+.7);ctx.closePath();ctx.fill();ctx.strokeStyle='#57ff91';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(cx,cy);ctx.lineTo(cx+Math.cos(a)*r,cy+Math.sin(a)*r);ctx.stroke();ctx.fillStyle='#c7ffd5';ctx.font='11px Consolas';ctx.fillText('LOCAL SCOPE',12,20);a=(a+.018)%(Math.PI*2);requestAnimationFrame(draw)}draw()}
+function loadRobot(type){let board=document.getElementById('board').value;let code='';if(type==='blink')code='void setup() {\\n  pinMode(LED_BUILTIN, OUTPUT);\\n}\\nvoid loop() {\\n  digitalWrite(LED_BUILTIN, HIGH);\\n  delay(500);\\n  digitalWrite(LED_BUILTIN, LOW);\\n  delay(500);\\n}';if(type==='servo')code='#include <Servo.h>\\nServo arm;\\nvoid setup() { arm.attach(9); }\\nvoid loop() {\\n  for (int p=0; p<=180; p+=2) { arm.write(p); delay(15); }\\n  for (int p=180; p>=0; p-=2) { arm.write(p); delay(15); }\\n}';if(type==='ultrasonic')code='const int trigPin = 9;\\nconst int echoPin = 10;\\nvoid setup() {\\n  pinMode(trigPin, OUTPUT); pinMode(echoPin, INPUT);\\n  Serial.begin(9600);\\n}\\nvoid loop() {\\n  digitalWrite(trigPin, LOW); delayMicroseconds(2);\\n  digitalWrite(trigPin, HIGH); delayMicroseconds(10);\\n  digitalWrite(trigPin, LOW);\\n  long duration = pulseIn(echoPin, HIGH, 30000);\\n  float cm = duration * 0.0343 / 2.0;\\n  Serial.println(cm); delay(250);\\n}';document.getElementById('robotCode').value=code;document.getElementById('robotOutput').textContent='Loaded '+type+' template for '+board+'. Check pin compatibility before wiring.'}
+function inspectCode(){let c=document.getElementById('robotCode').value,o=[];o.push('Lines: '+c.split('\\n').length);o.push('Braces balanced: '+((c.match(/{/g)||[]).length===(c.match(/}/g)||[]).length?'YES':'NO'));o.push('setup() found: '+/setup\\s*\\(/.test(c));o.push('loop() found: '+/loop\\s*\\(/.test(c));o.push('This is a lightweight structure check, not a compiler.');document.getElementById('robotOutput').textContent=o.join('\\n')}
+function downloadCode(){let blob=new Blob([document.getElementById('robotCode').value],{type:'text/plain'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='fyro_robot_firmware.ino';a.click();URL.revokeObjectURL(a.href)}
+let ff=document.getElementById('fileForm');if(ff)ff.addEventListener('submit',async e=>{e.preventDefault();let out=document.getElementById('actionOutput');out.textContent='Analyzing sample in memory...';let r=await fetch('/api/analyze',{method:'POST',body:new FormData(ff)});let j=await r.json();out.textContent=j.output||j.error});
+</script></body></html>
+"""
 
-    def clear(self):
-        for w in self.main.winfo_children(): w.destroy()
+@app.route("/health")
+def health(): return jsonify(status="ok",app="FYRO_X3",version="4.0-web-local")
 
-    def heading(self,title,subtitle):
-        box=tk.Frame(self.main,bg=BG); box.pack(fill="x",pady=(4,16))
-        tk.Label(box,text=title.upper(),font=("Consolas",22,"bold"),fg=GREEN,bg=BG).pack(anchor="w")
-        tk.Label(box,text=subtitle,font=("Segoe UI",10),fg=MUTED,bg=BG).pack(anchor="w",pady=(5,0))
-
-    def panel(self,parent,title=None):
-        f=tk.Frame(parent,bg=PANEL,highlightbackground=LINE,highlightthickness=1)
-        if title: tk.Label(f,text=title.upper(),font=("Consolas",10,"bold"),fg=GREEN,bg=PANEL).pack(anchor="w",padx=14,pady=(12,8))
-        return f
-
-    def label(self,parent,text,size=10,color="#d7f4df",font="Segoe UI",bold=False,**kw):
-        return tk.Label(parent,text=text,font=(font,size,"bold" if bold else "normal"),fg=color,bg=kw.pop("bg",PANEL),**kw)
-
-    def button(self,parent,text,command):
-        return tk.Button(parent,text=text,command=command,bg="#104522",fg="#e6ffec",activebackground="#176b34",activeforeground="white",relief="flat",bd=0,font=("Segoe UI",9,"bold"),padx=14,pady=9,cursor="hand2")
-
-    def navigate(self,name):
-        self.current=name; self.clear()
-        for n,b in self.nav.items(): b.configure(bg="#104522" if n==name else "#050e08",fg=GREEN if n==name else "#c6e9d0")
-        if name=="Dashboard": self.dashboard()
-        elif name=="Network Intelligence": self.network_page()
-        elif name=="Cyber Defense": self.guided_page(name,"WINDOWS DEFENSE CENTER","Review your built-in Windows protections. FYRO never disables security controls or changes system settings automatically.",[("Open Windows Security",self.open_security),("Check Firewall",self.firewall_check),("Check Defender status",self.defender_check)])
-        elif name=="Android Recovery Center": self.guided_page(name,"OWNER-AUTHORIZED ANDROID RECOVERY","Connect only a device you own or have permission to service. Use manufacturer recovery instructions. This tool does not bypass locks, accounts, or Factory Reset Protection.",[("Show ADB connection status",self.adb_check),("Recovery safety checklist",self.recovery_check)])
-        elif name=="Website Security": self.website_page()
-        elif name=="Scam Investigation": self.scam_page()
-        elif name=="Security Monitoring": self.monitor_page()
-        elif name=="Case Management": self.cases_page()
-        elif name=="Device Reset & Recovery": self.guided_page(name,"DEVICE RESET & RECOVERY","Factory reset permanently removes local data. Back up first, confirm ownership, and follow the device maker's official steps. Account-lock bypass is not supported.",[("Open Windows Recovery",self.open_recovery),("Backup checklist",self.backup_check)])
-        elif name=="Malware Lab": self.malware_page()
-
-    def dashboard(self):
-        self.heading("Command Center","Live overview of your local defensive workstation.")
-        top=tk.Frame(self.main,bg=BG); top.pack(fill="x")
-        for title,value,sub in [("NETWORK STATUS", "LOCAL", "Private network discovery"),("PROTECTION","CHECK", "Windows security status"),("CASES",str(self.case_count()),"Saved locally"),("LIVE ALERTS","0","No active FYRO alerts")]:
-            p=self.panel(top); p.pack(side="left",fill="both",expand=True,padx=(0,10))
-            self.label(p,title,9,GREEN,"Consolas",True).pack(anchor="w",padx=14,pady=(12,4))
-            self.label(p,value,22,"#f1fff4","Consolas",True).pack(anchor="w",padx=14)
-            self.label(p,sub,8,MUTED).pack(anchor="w",padx=14,pady=(0,12))
-        row=tk.Frame(self.main,bg=BG); row.pack(fill="both",expand=True,pady=14)
-        radar=self.panel(row,"NETWORK RADAR"); radar.pack(side="left",fill="both",expand=True,padx=(0,10))
-        self.radar=tk.Canvas(radar,bg="#020704",height=310,highlightthickness=0); self.radar.pack(fill="both",expand=True,padx=12,pady=8)
-        right=tk.Frame(row,bg=BG); right.pack(side="left",fill="both",expand=True)
-        status=self.panel(right,"SYSTEM PROTECTION"); status.pack(fill="x",pady=(0,10))
-        self.label(status,"WINDOWS DEFENDER  •  FIREWALL",12,"#eaffef","Segoe UI",True).pack(anchor="w",padx=16,pady=(12,4))
-        self.label(status,"Use Cyber Defense to inspect built-in protection status.",9,MUTED).pack(anchor="w",padx=16,pady=(0,12))
-        tools=self.panel(right,"QUICK ACCESS"); tools.pack(fill="both",expand=True)
-        for n,cmd in [("START NETWORK SCAN",self.start_scan),("MALWARE FILE TRIAGE",lambda:self.navigate("Malware Lab")),("CREATE INVESTIGATION CASE",self.new_case),("OPEN SECURITY MONITOR",lambda:self.navigate("Security Monitoring"))]:
-            self.button(tools,n,cmd).pack(fill="x",padx=14,pady=5)
-        term=self.panel(self.main,"FYRO_X3 TERMINAL"); term.pack(fill="x")
-        self.terminal=tk.Text(term,height=7,bg="#020704",fg="#70ff91",insertbackground=GREEN,font=("Consolas",9),relief="flat",wrap="word")
-        self.terminal.pack(fill="x",padx=12,pady=(0,12))
-        for line in self.recent_events(): self.terminal.insert("end",line+"\n")
-        self.terminal.configure(state="disabled")
-
-    def log(self,msg):
-        line=time.strftime("%H:%M:%S")+"  "+msg
-        try:
-            with sqlite3.connect(DB) as c: c.execute("INSERT INTO events(event,created) VALUES(?,?)",(msg,time.strftime("%Y-%m-%d %H:%M:%S")))
-        except Exception: pass
-        if hasattr(self,"terminal") and self.current=="Dashboard":
-            self.terminal.configure(state="normal"); self.terminal.insert("end",line+"\n"); self.terminal.see("end"); self.terminal.configure(state="disabled")
-
-    def recent_events(self):
-        with sqlite3.connect(DB) as c: rows=c.execute("SELECT event,created FROM events ORDER BY id DESC LIMIT 7").fetchall()
-        return [f"{r[1][-8:]}  {r[0]}" for r in reversed(rows)]
-
-    def case_count(self):
-        with sqlite3.connect(DB) as c: return c.execute("SELECT COUNT(*) FROM cases").fetchone()[0]
-
-    def network_page(self):
-        self.heading("Network Intelligence","Discover responding devices on your current private IPv4 /24 network.")
-        bar=tk.Frame(self.main,bg=BG); bar.pack(fill="x",pady=(0,10))
-        self.button(bar,"▶  START AUTHORIZED SCAN",self.start_scan).pack(side="left")
-        self.net_status=self.label(bar,"Idle • current LAN only",9,MUTED,bg=BG); self.net_status.pack(side="left",padx=16)
-        p=self.panel(self.main,"DISCOVERED DEVICES"); p.pack(fill="both",expand=True)
-        self.tree=ttk.Treeview(p,columns=("ip","name","mac","state"),show="headings")
-        for col,width in [("ip",160),("name",280),("mac",230),("state",140)]: self.tree.heading(col,text=col.upper()); self.tree.column(col,width=width)
-        self.tree.pack(fill="both",expand=True,padx=12,pady=12)
-
-    def start_scan(self):
-        if self.scanning: return
-        self.scanning=True; self.top_status.config(text="● SCANNING",fg=AMBER); self.log("Authorized local network discovery started.")
-        threading.Thread(target=self.scan_worker,daemon=True).start()
-
-    def scan_worker(self):
-        try:
-            ip=local_ip()
-            if ip=="127.0.0.1": raise RuntimeError("No active network interface detected.")
-            net=ipaddress.ip_network(ip+"/24",strict=False); found=[ip]
-            # Bounded workers avoid creating hundreds of simultaneous processes.
-            from concurrent.futures import ThreadPoolExecutor,as_completed
-            def probe(addr):
-                args=["ping","-n","1","-w",str(CFG["scan_timeout_ms"]),str(addr)] if os.name=="nt" else ["ping","-c","1","-W","1",str(addr)]
-                try: return str(addr) if hidden_run(args,3).returncode==0 else None
-                except Exception: return None
-            with ThreadPoolExecutor(max_workers=32) as pool:
-                futures=[pool.submit(probe,a) for a in net.hosts() if str(a)!=ip]
-                for f in as_completed(futures):
-                    result=f.result()
-                    if result: found.append(result)
-            macs={}
-            try:
-                for line in hidden_run(["arp","-a"],4).stdout.splitlines():
-                    m=re.search(r"(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F-]{17})",line)
-                    if m: macs[m.group(1)]=m.group(2)
-            except Exception: pass
-            rows=[]
-            for addr in sorted(set(found),key=lambda x:tuple(map(int,x.split(".")))):
-                try: host=socket.gethostbyaddr(addr)[0]
-                except Exception: host="Unknown"
-                rows.append((addr,host,macs.get(addr,"Not in ARP cache"),"RESPONDING"))
-            self.devices=rows; self.after(0,self.show_devices,rows); self.log(f"Scan complete: {len(rows)} responding device(s).")
-            self.log("Ping filtering may hide devices; router DHCP list can be more complete.")
-        except Exception as e: self.log("Scan error: "+str(e))
-        finally:
-            self.scanning=False; self.after(0,lambda:self.top_status.config(text="● SYSTEM READY",fg=GREEN))
-
-    def show_devices(self,rows):
-        if hasattr(self,"tree") and self.current=="Network Intelligence":
-            for x in self.tree.get_children(): self.tree.delete(x)
-            for r in rows: self.tree.insert("","end",values=r)
-        if hasattr(self,"net_status") and self.current=="Network Intelligence": self.net_status.config(text=f"{len(rows)} responding device(s)")
-
-    def guided_page(self,name,title,desc,actions):
-        self.heading(name,desc)
-        p=self.panel(self.main,title); p.pack(fill="x",pady=8)
-        for text,cmd in actions: self.button(p,text,cmd).pack(anchor="w",padx=18,pady=7)
-        note=self.panel(self.main,"SAFETY NOTICE"); note.pack(fill="x",pady=10)
-        self.label(note,"This module provides safe checks and guided workflows. It does not bypass access controls, exploit devices, or make destructive changes.",10,MUTED,wraplength=850,justify="left").pack(anchor="w",padx=18,pady=16)
-
-    def open_security(self):
-        try: os.startfile("windowsdefender:")
-        except Exception: messagebox.showinfo("Windows Security","Open Windows Security from Start > Settings > Privacy & security > Windows Security.")
-        self.log("Opened Windows Security entry point.")
-
-    def firewall_check(self):
-        try:
-            r=hidden_run(["netsh","advfirewall","show","allprofiles","state"],5)
-            messagebox.showinfo("Firewall status",r.stdout[:3000] or r.stderr)
-            self.log("Read Windows Firewall profile status.")
-        except Exception as e: messagebox.showerror("Check failed",str(e))
-
-    def defender_check(self):
-        try:
-            r=hidden_run(["powershell","-NoProfile","-Command","Get-MpComputerStatus | Select-Object AntivirusEnabled,RealTimeProtectionEnabled,AntivirusSignatureLastUpdated | Format-List"],10)
-            messagebox.showinfo("Defender status",r.stdout[:3000] or r.stderr)
-            self.log("Read Windows Defender status.")
-        except Exception as e: messagebox.showerror("Check failed",str(e))
-
-    def adb_check(self):
-        try:
-            r=hidden_run(["adb","devices"],8); messagebox.showinfo("ADB devices",r.stdout or r.stderr or "No ADB output.")
-            self.log("Checked authorized ADB device connection.")
-        except FileNotFoundError: messagebox.showwarning("ADB unavailable","Android Platform Tools (ADB) are not installed or not on PATH.")
-        except Exception as e: messagebox.showerror("ADB check failed",str(e))
-
-    def recovery_check(self):
-        messagebox.showinfo("Recovery checklist","1. Confirm device ownership.\n2. Back up accessible files.\n3. Confirm the Google/Samsung account credentials.\n4. Follow the manufacturer's official recovery instructions.\n5. Never attempt account-lock bypass.")
-        self.log("Displayed Android recovery safety checklist.")
-
-    def open_recovery(self):
-        try: os.startfile("ms-settings:recovery")
-        except Exception: messagebox.showinfo("Recovery","Open Settings > System > Recovery.")
-        self.log("Opened Windows Recovery settings.")
-
-    def backup_check(self):
-        messagebox.showinfo("Before reset","Back up files, photos, browser data, and recovery keys. Keep the device charged. Confirm you know the account credentials needed after reset. A reset erases local data.")
-        self.log("Displayed reset backup checklist.")
-
-    def website_page(self):
-        self.heading("Website Security","Read-only checks for a website you own or are authorized to review.")
-        p=self.panel(self.main,"BASIC HTTPS & RESPONSE REVIEW"); p.pack(fill="x")
-        self.web_entry=tk.Entry(p,bg="#020704",fg="#d8ffe2",insertbackground=GREEN,font=("Consolas",11),relief="flat")
-        self.web_entry.pack(fill="x",padx=16,pady=12,ipady=9)
-        self.button(p,"RUN SAFE REVIEW",self.website_check).pack(anchor="w",padx=16,pady=(0,12))
-        self.web_out=tk.Text(self.main,height=16,bg="#020704",fg="#a9e9b9",font=("Consolas",9),relief="flat",wrap="word")
-        self.web_out.pack(fill="both",expand=True,pady=12)
-
-    def website_check(self):
-        raw=self.web_entry.get().strip(); parsed=urlparse(raw if "://" in raw else "https://"+raw)
-        if not parsed.hostname or any(ch.isspace() for ch in raw):
-            messagebox.showwarning("Invalid address","Enter a valid website hostname."); return
-        host=parsed.hostname
-        def worker():
-            lines=[f"HOST: {host}","Scope: read-only request; no crawling or exploitation."]
-            try:
-                req=urllib.request.Request("https://"+host,headers={"User-Agent":"FYRO_X3-SafeReview/3.0"})
-                with urllib.request.urlopen(req,timeout=8,context=ssl.create_default_context()) as r:
-                    lines += [f"HTTPS: connected","HTTP STATUS: {r.status}"]
-                    for h in ["Strict-Transport-Security","Content-Security-Policy","X-Content-Type-Options","X-Frame-Options","Referrer-Policy"]:
-                        lines.append(f"{h}: {r.headers.get(h,'NOT PRESENT')}")
-            except Exception as e: lines.append("HTTPS REVIEW ERROR: "+str(e))
-            self.after(0,lambda:self.show_web_result("\n".join(lines)))
-        threading.Thread(target=worker,daemon=True).start(); self.log("Started read-only website header review for "+host)
-
-    def show_web_result(self,text):
-        if self.current=="Website Security":
-            self.web_out.delete("1.0","end"); self.web_out.insert("end",text)
-
-    def scam_page(self):
-        self.heading("Scam Investigation","Local URL triage. A valid URL is not proof that a website is trustworthy.")
-        p=self.panel(self.main,"URL TRIAGE"); p.pack(fill="x")
-        self.scam_entry=tk.Entry(p,bg="#020704",fg="#d8ffe2",insertbackground=GREEN,font=("Consolas",11),relief="flat")
-        self.scam_entry.pack(fill="x",padx=16,pady=12,ipady=9)
-        self.button(p,"ANALYZE URL FORMAT",self.scam_check).pack(anchor="w",padx=16,pady=(0,12))
-        self.scam_out=self.label(self.main,"No URL analyzed.",10,MUTED,bg=BG,justify="left"); self.scam_out.pack(anchor="w",pady=16)
-
-    def scam_check(self):
-        raw=self.scam_entry.get().strip(); parsed=urlparse(raw if "://" in raw else "https://"+raw)
-        host=parsed.hostname or ""; suspicious=[]
-        if not host or "." not in host: suspicious.append("Malformed hostname")
-        if host and (host.startswith("xn--") or ".xn--" in host): suspicious.append("Punycode hostname: inspect carefully")
-        if host and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}",host): suspicious.append("IP-address URL")
-        if "@" in raw: suspicious.append("Contains @ character")
-        if len(host)>50: suspicious.append("Unusually long hostname")
-        result="\n".join(["HOST: "+(host or "not detected"),"FORMAT: "+("VALID-LOOKING" if host and "." in host else "INVALID"),"NOTES: "+("; ".join(suspicious) if suspicious else "No simple format flags detected."),"VERDICT: UNKNOWN. This check cannot establish whether a site is safe."])
-        self.scam_out.config(text=result,fg=AMBER if suspicious else MUTED); self.log("Performed local URL-format triage; no reputation verdict made.")
-
-    def monitor_page(self):
-        self.heading("Security Monitoring","FYRO local event history. This is not a full antivirus or continuous endpoint detection system.")
-        p=self.panel(self.main,"RECENT ACTIVITY"); p.pack(fill="both",expand=True)
-        box=tk.Text(p,bg="#020704",fg="#9debb0",font=("Consolas",9),relief="flat")
-        box.pack(fill="both",expand=True,padx=12,pady=12)
-        for line in self.recent_events(): box.insert("end",line+"\n")
-        self.button(p,"REFRESH ACTIVITY",lambda:self.navigate("Security Monitoring")).pack(anchor="w",padx=12,pady=(0,12))
-
-    def cases_page(self):
-        self.heading("Case Management","Create and retain local investigation notes on this Windows account.")
-        p=self.panel(self.main,"LOCAL CASE REGISTER"); p.pack(fill="both",expand=True)
-        self.case_tree=ttk.Treeview(p,columns=("id","title","created"),show="headings")
-        for col,w in [("id",70),("title",420),("created",220)]: self.case_tree.heading(col,text=col.upper()); self.case_tree.column(col,width=w)
-        self.case_tree.pack(fill="both",expand=True,padx=12,pady=12)
-        row=tk.Frame(p,bg=PANEL); row.pack(anchor="w",padx=12,pady=(0,12))
-        self.button(row,"+ NEW CASE",self.new_case).pack(side="left")
-        self.button(row,"REFRESH",self.refresh_cases).pack(side="left",padx=8)
-        self.button(row,"VIEW NOTES",self.view_case).pack(side="left")
-        self.refresh_cases()
-
-    def refresh_cases(self):
-        if not hasattr(self,"case_tree"): return
-        for x in self.case_tree.get_children(): self.case_tree.delete(x)
-        with sqlite3.connect(DB) as c: rows=c.execute("SELECT id,title,created FROM cases ORDER BY id DESC").fetchall()
-        for r in rows: self.case_tree.insert("","end",values=r)
-
-    def new_case(self):
-        title=simpledialog.askstring("New case","Case title:",parent=self)
-        if not title: return
-        notes=simpledialog.askstring("Case notes","Short notes:",parent=self) or ""
-        with sqlite3.connect(DB) as c: c.execute("INSERT INTO cases(title,notes,created) VALUES(?,?,?)",(title.strip(),notes,time.strftime("%Y-%m-%d %H:%M")))
-        self.log("New investigation case saved."); self.refresh_cases()
-        if self.current=="Dashboard": self.navigate("Dashboard")
-
-    def view_case(self):
-        selected=self.case_tree.selection()
-        if not selected: messagebox.showinfo("Case notes","Select a case first."); return
-        cid=self.case_tree.item(selected[0],"values")[0]
-        with sqlite3.connect(DB) as c: row=c.execute("SELECT title,notes,created FROM cases WHERE id=?",(cid,)).fetchone()
-        messagebox.showinfo(row[0],f"Created: {row[2]}\n\n{row[1] or 'No notes.'}")
-
-    def malware_page(self):
-        self.heading("Malware Lab","Safe local file triage. Files are read as data only; nothing is executed, modified, or uploaded.")
-        p=self.panel(self.main,"STATIC FILE INSPECTION"); p.pack(fill="x")
-        self.file_label=self.label(p,"No file selected.",9,MUTED); self.file_label.pack(anchor="w",padx=16,pady=8)
-        row=tk.Frame(p,bg=PANEL); row.pack(anchor="w",padx=16,pady=(0,14))
-        self.button(row,"SELECT FILE & ANALYZE",self.select_malware_file).pack(side="left")
-        self.button(row,"CLEAR",lambda:self.mal_out.delete("1.0","end")).pack(side="left",padx=8)
-        self.mal_out=tk.Text(self.main,height=18,bg="#020704",fg="#a9e9b9",font=("Consolas",9),relief="flat",wrap="word")
-        self.mal_out.pack(fill="both",expand=True,pady=12)
-        note=self.panel(self.main,"LAB SAFETY"); note.pack(fill="x")
-        self.label(note,"No malware generation, execution, persistence, spreading, credential access, or evasion. Static metadata and SHA-256 only.",9,MUTED).pack(anchor="w",padx=16,pady=12)
-
-    def select_malware_file(self):
-        path=filedialog.askopenfilename(title="Choose a file for static inspection")
-        if not path: return
-        self.file_label.config(text=Path(path).name)
-        try:
-            p=Path(path); size=p.stat().st_size; h=hashlib.sha256(); sample=b""
-            with p.open("rb") as f:
-                sample=f.read(1024*1024); h.update(sample)
-                for chunk in iter(lambda:f.read(1024*1024),b""): h.update(chunk)
-            strings=re.findall(rb"[ -~]{6,}",sample)
-            out=[f"FILE: {p.name}",f"SIZE: {size:,} bytes",f"SHA-256: {h.hexdigest()}",f"FIRST-MEGABYTE ASCII STRINGS: {len(strings)}","", "SAMPLE STRINGS (first 30):"]
-            out += [x.decode("ascii","replace")[:180] for x in strings[:30]]
-            out += ["","NOTE: Hashes and strings do not prove a file is malicious or safe."]
-            self.mal_out.delete("1.0","end"); self.mal_out.insert("end","\n".join(out)); self.log("Static file triage completed: "+p.name)
-        except Exception as e: messagebox.showerror("File analysis failed",str(e))
-
-    def animate(self):
-        if hasattr(self,"radar") and self.current=="Dashboard":
-            c=self.radar; w=max(c.winfo_width(),300); h=max(c.winfo_height(),260); c.delete("all")
-            cx=w/2; cy=h/2; r=min(w,h)*.40
-            for k in (0.25,0.5,0.75,1):
-                c.create_oval(cx-r*k,cy-r*k,cx+r*k,cy+r*k,outline="#15532a")
-            c.create_line(cx-r,cy,cx+r,cy,fill="#123d22"); c.create_line(cx,cy-r,cx,cy+r,fill="#123d22")
-            a=self.angle; x=cx+r*math.cos(a); y=cy+r*math.sin(a)
-            c.create_line(cx,cy,x,y,fill=GREEN,width=2)
-            c.create_oval(cx-4,cy-4,cx+4,cy+4,fill=GREEN,outline="")
-            for i,d in enumerate(self.devices[:18]):
-                q=(i*2.399)%6.28; rr=r*(.25+(i%5)*.14)
-                px,py=cx+rr*math.cos(q),cy+rr*math.sin(q); c.create_oval(px-3,py-3,px+3,py+3,fill=GREEN,outline="")
-            self.angle=(self.angle+.055)%(math.pi*2)
-        self.after(70,self.animate)
-
-    def check_updates(self):
-        url=str(CFG.get("update_manifest_url",MANIFEST)).strip()
-        self.log("Checking official GitHub update manifest.")
-        threading.Thread(target=self.update_worker,args=(url,),daemon=True).start()
-
-    def update_worker(self,url):
-        try:
-            req=urllib.request.Request(url,headers={"User-Agent":"FYRO-X3-Updater"})
-            with urllib.request.urlopen(req,timeout=15) as r: data=json.loads(r.read().decode("utf-8-sig"))
-            ver,download,sha=data["version"],data["download_url"],data["sha256"]
-            if version_tuple(ver)<=version_tuple(VERSION):
-                self.after(0,lambda:messagebox.showinfo("Updates","You are using the latest published version.")); self.log("No update available."); return
-            if not download.startswith("https://github.com/zaro-store/FYRO_X3/releases/download/") or not re.fullmatch(r"[0-9a-fA-F]{64}",sha): raise ValueError("Untrusted update manifest.")
-            self.after(0,lambda:self.install_update(ver,download,sha))
-        except Exception as e:
-            err=str(e); self.after(0,lambda err=err:messagebox.showerror("Update check failed",err)); self.log("Update check failed: "+err)
-
-    def install_update(self,version,url,expected):
-        if not getattr(sys,"frozen",False):
-            messagebox.showinfo("Update available",f"Version {version} is available. Run the updated installer build to upgrade."); return
-        if not messagebox.askyesno("Update available",f"FYRO_X3 {version} is available. Install now?"): return
-        threading.Thread(target=self.download_update,args=(url,expected),daemon=True).start()
-
-    def download_update(self,url,expected):
-        try:
-            req=urllib.request.Request(url,headers={"User-Agent":"FYRO-X3-Updater"})
-            with urllib.request.urlopen(req,timeout=60) as r: blob=r.read()
-            if hashlib.sha256(blob).hexdigest().lower()!=expected.lower(): raise ValueError("SHA-256 verification failed.")
-            target=Path(sys.executable); new=target.with_suffix(".new.exe"); new.write_bytes(blob)
-            script=BASE/"apply_update.bat"
-            script.write_text('@echo off\r\ntimeout /t 3 /nobreak >nul\r\n'+f'move /Y "{new}" "{target}" >nul\r\nif errorlevel 1 exit /b 1\r\nstart "" "{target}"\r\ndel "%~f0"\r\n',encoding="utf-8")
-            subprocess.Popen(["cmd","/c",str(script)],creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)); self.after(0,self.destroy)
-        except Exception as e:
-            err=str(e); self.after(0,lambda err=err:messagebox.showerror("Update failed",err)); self.log("Update failed: "+err)
-
-if __name__=="__main__": Lab().mainloop()
+if __name__=="__main__":
+    print("\\nFYRO_X3 SECRET LAB | Local Web Edition")
+    print("Open: http://127.0.0.1:5000")
+    print("First launch: create a strong owner password.")
+    app.run(host="127.0.0.1",port=5000,debug=False)

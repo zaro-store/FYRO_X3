@@ -45,6 +45,8 @@ def setup_needed():
     c=db(); n=c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]; c.close(); return n==0
 
 def page(title, subtitle, body, active="dashboard"):
+    if active not in ("dashboard", "network", "virus"):
+        body += '<section class="panel terminal-panel"><div class="panel-head">' + title.upper() + ' TERMINAL <i>FYRO SAFE COMMAND INTERFACE</i></div><div class="terminal" id="terminal"><div>[SYSTEM] ' + title + ' workspace initialized.</div><div>[READY] Type help for available safe commands.</div></div><form class="command" onsubmit="runCommand(event,\'' + active + '\')"><b>fyro@' + active + ':~$</b><input id="cmd-' + active + '" autocomplete="off" placeholder="help"><button>EXECUTE</button></form></section>'
     return render_template_string(TEMPLATE, title=title, subtitle=subtitle, body=body, active=active, sections=SECTIONS, setup=setup_needed(), session_owner=True, error="")
 
 LOGIN = """

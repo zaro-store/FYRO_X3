@@ -45,7 +45,7 @@ def setup_needed():
     c=db(); n=c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]; c.close(); return n==0
 
 def page(title, subtitle, body, active="dashboard"):
-    return render_template_string(TEMPLATE, title=title, subtitle=subtitle, body=body, active=active, sections=SECTIONS, setup=setup_needed())
+    return render_template_string(TEMPLATE, title=title, subtitle=subtitle, body=body, active=active, sections=SECTIONS, setup=setup_needed(), session_owner=True, error="")
 
 LOGIN = """
 <div class="auth-wrap"><div class="auth-card"><div class="sigil">⛨</div><div class="eyebrow">FYRO_X3 // PRIVATE ACCESS</div>
